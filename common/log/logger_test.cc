@@ -763,6 +763,39 @@ TEST_F(LoggerTest, MalformedConfigFileTest)
 }
 
 /**
+ * @test MalformedConfigRepairHotReloadTest - 修复错误配置后恢复监控
+ * @brief 验证无效配置不会永久终止监控线程，修复 JSON 后可继续热更新
+ */
+TEST_F(LoggerTest, MalformedConfigRepairHotReloadTest)
+{
+    std::ofstream file(test_config_file_);
+    file << "{ invalid json format }";
+    file.close();
+
+    ASSERT_TRUE(Logger::GetInstance()->Init(test_config_file_));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+
+    nlohmann::json config = {{"LoggerConfig",
+                              {{"LogType", "console"},
+                               {"LogLevel", "trace"},
+                               {"ConsoleLogLevel", "error"},
+                               {"FlushOnLevel", "critical"}}}};
+    std::ofstream repaired(test_config_file_, std::ios::trunc);
+    repaired << config.dump(4);
+    repaired.close();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    testing::internal::CaptureStdout();
+    LOG(info) << "Info filtered after repaired config";
+    LOG(error) << "Error allowed after repaired config";
+    Logger::GetInstance()->Uninit();
+
+    std::string output = testing::internal::GetCapturedStdout();
+    EXPECT_TRUE(output.find("Error allowed after repaired config") != std::string::npos);
+    EXPECT_TRUE(output.find("Info filtered after repaired config") == std::string::npos);
+}
+
+/**
  * @test 21. ConfigFileHotReloadTest - 配置文件热更新（动态生效）
  * @brief 验证通过修改配置文件后，FlushOnLevel 通过 LoggerConfigChecker 线程自动生效
  * @note 测试策略：使用 FlushOnLevel 而非 FileLogLevel 来验证热更新，
@@ -837,9 +870,10 @@ TEST_F(LoggerTest, ConfigFileHotReloadFileLevelTest)
     LOG(info) << "Info before file level change";
     LOG(warning) << "Warning before file level change";
 
-    // 模拟热更新：将 FileLogLevel 从 info 改为 warning
-    // （这正是 LoggerConfigChecker → LogApplyConfig → SetLogFileLevel 所做的事）
-    Logger::GetInstance()->SetLogFileLevel(Logger::warning);
+    // 修改配置文件并等待 LoggerConfigChecker 自动应用
+    config["LoggerConfig"]["FileLogLevel"] = "warning";
+    CreateTestConfigFile(config);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 
     LOG(info) << "Info after file level change";
     LOG(warning) << "Warning after file level change";
@@ -881,9 +915,10 @@ TEST_F(LoggerTest, ConfigFileHotReloadConsoleLevelTest)
     LOG(info) << "Info before console level change";
     LOG(error) << "Error before console level change";
 
-    // 模拟热更新：将 ConsoleLogLevel 从 info 改为 error
-    // （这正是 LoggerConfigChecker → LogApplyConfig → SetLogConsoleLevel 所做的事）
-    Logger::GetInstance()->SetLogConsoleLevel(Logger::error);
+    // 修改配置文件并等待 LoggerConfigChecker 自动应用
+    config["LoggerConfig"]["ConsoleLogLevel"] = "error";
+    CreateTestConfigFile(config);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 
     LOG(info) << "Info after console level change";
     LOG(error) << "Error after console level change";
@@ -1223,6 +1258,70 @@ TEST_F(LoggerTest, MultipleInitUninitCyclesTest)
         EXPECT_TRUE(content.find("Cycle " + std::to_string(cycle) + " message") != std::string::npos)
             << "Log content missing on cycle " << cycle;
     }
+}
+
+/**
+ * @test ReinitConfigMonitorTest - Uninit 后重新初始化配置监控线程
+ * @brief 验证旧监控线程已停止，重新初始化后仍能热更新新配置
+ */
+TEST_F(LoggerTest, ReinitConfigMonitorTest)
+{
+    nlohmann::json config = {{"LoggerConfig",
+                              {{"FileName", test_log_file_},
+                               {"LogType", "file"},
+                               {"LogLevel", "trace"},
+                               {"FileLogLevel", "info"},
+                               {"FlushOnLevel", "critical"}}}};
+    CreateTestConfigFile(config);
+
+    ASSERT_TRUE(Logger::GetInstance()->Init(test_config_file_));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    LOG(info) << "First config monitor message";
+    Logger::GetInstance()->Uninit();
+
+    config["LoggerConfig"]["FileLogLevel"] = "error";
+    CreateTestConfigFile(config);
+    ASSERT_TRUE(Logger::GetInstance()->Init(test_config_file_));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+
+    LOG(info) << "Filtered after reinitialization";
+    LOG(error) << "Error after reinitialization";
+    Logger::GetInstance()->Uninit();
+
+    std::string content = ReadFileContent(test_log_file_);
+    EXPECT_TRUE(content.find("First config monitor message") != std::string::npos);
+    EXPECT_TRUE(content.find("Filtered after reinitialization") == std::string::npos);
+    EXPECT_TRUE(content.find("Error after reinitialization") != std::string::npos);
+}
+
+/**
+ * @test ConcurrentUninitReinitTest - 并发日志与生命周期切换
+ * @brief 验证日志线程与 Uninit/Reinit 并发时不会崩溃或数据竞争
+ */
+TEST_F(LoggerTest, ConcurrentUninitReinitTest)
+{
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        std::string log_file = test_log_dir_ + "/concurrent_" + std::to_string(cycle) + ".log";
+        ASSERT_TRUE(
+            Logger::GetInstance()->Init(log_file, Logger::file, Logger::info, 10, 3));
+
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([cycle, t]() {
+                for (int i = 0; i < 500; ++i) {
+                    LOG(info) << "Concurrent cycle " << cycle << " thread " << t << " line " << i;
+                }
+            });
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        Logger::GetInstance()->Uninit();
+        for (auto &thread : threads) {
+            thread.join();
+        }
+    }
+
+    SUCCEED();
 }
 
 // ============================================================
@@ -1726,6 +1825,21 @@ TEST_F(LoggerTest, SpecialCharsMessageTest)
     std::string content = ReadFileContent(test_log_file_);
     EXPECT_TRUE(content.find("Special chars:") != std::string::npos);
     EXPECT_TRUE(content.find("Unicode:") != std::string::npos);
+}
+
+/**
+ * @test InvalidRotationArgumentsTest - 非法轮转参数
+ * @brief 验证零文件大小和零备份数会被拒绝，而不会创建异常 sink
+ */
+TEST_F(LoggerTest, InvalidRotationArgumentsTest)
+{
+    EXPECT_FALSE(
+        Logger::GetInstance()->Init(test_log_file_, Logger::file, Logger::info, 0, 3));
+    Logger::GetInstance()->Uninit();
+
+    EXPECT_FALSE(
+        Logger::GetInstance()->Init(test_log_file_, Logger::file, Logger::info, 10, 0));
+    Logger::GetInstance()->Uninit();
 }
 
 /**

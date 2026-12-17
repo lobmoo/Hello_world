@@ -33,6 +33,7 @@ add_subdirectory(core)
 
 option(ENABLE_TESTS "Enable unit tests" ON)
 if(ENABLE_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    enable_testing()
     # Tests are only built for native builds (need to run on host)
     add_subdirectory(tests)
 elseif(ENABLE_TESTS AND CMAKE_CROSSCOMPILING)

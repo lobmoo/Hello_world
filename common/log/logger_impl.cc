@@ -44,7 +44,7 @@ Logger::LoggerImpl::~LoggerImpl()
 
 void Logger::LoggerImpl::LoggerConfigChecker()
 {
-    fs::file_time_type last_write_time;
+    fs::file_time_type last_write_time = fs::file_time_type::min();
     pthread_setname_np(pthread_self(), "LogConfigCheck");
     while (is_running_) {
         try {
@@ -54,8 +54,6 @@ void Logger::LoggerImpl::LoggerConfigChecker()
                 LoggerConfig config(log_config_file_path_);
                 if (config.GetIsValid()) {
                     LogApplyConfig(config);
-                } else {
-                    break; // TODO(wwk): Better error handling needed
                 }
             }
         } catch (const fs::filesystem_error &) {
@@ -67,6 +65,8 @@ void Logger::LoggerImpl::LoggerConfigChecker()
 
 void Logger::LoggerImpl::LogApplyConfig(const LoggerConfig &config)
 {
+    SetLogLevel(config.GetLogLevel());
+    SetLogPattern(config.GetLogPattern());
     SetFlushOnLevel(config.GetFlushOnLevel());
     SetLogConsoleLevel(config.GetConsoleLogLevel());
     SetLogFileLevel(config.GetFileLogLevel());
@@ -74,8 +74,20 @@ void Logger::LoggerImpl::LogApplyConfig(const LoggerConfig &config)
 
 bool Logger::LoggerImpl::Init(const std::string &log_config_file_path)
 {
-    log_config_file_path_ = log_config_file_path;
     LoggerConfig config(log_config_file_path);
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        Stop();
+    }
+    if (config_thread_.joinable()) {
+        config_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        log_config_file_path_ = log_config_file_path;
+        is_running_ = true;
+    }
+
     Logger::LoggerType type = config.GetType();
     Logger::SeverityLevel level = config.GetLogLevel();
     std::string file_name = config.GetFileName();
@@ -83,13 +95,13 @@ bool Logger::LoggerImpl::Init(const std::string &log_config_file_path)
     uint32_t max_backup_index = config.GetMaxBackupIndex();
     bool is_async = config.GetIsAsync();
 
+    log_buffer_size_ = config.GetBufferSize();
     if (!Init(file_name, type, level, max_file_size, max_backup_index, is_async)) {
         return false;
     }
 
     SetFlushOnLevel(config.GetFlushOnLevel());
     SetLogPattern(config.GetLogPattern());
-    SetLogBufferSize(config.GetBufferSize());
 
     spdlog::level::level_enum console_level =
         GetLogLevelFromEnv("LOG_CONSOLE_LEVEL", static_cast<spdlog::level::level_enum>(level));
@@ -99,8 +111,8 @@ bool Logger::LoggerImpl::Init(const std::string &log_config_file_path)
     SetLogConsoleLevel(static_cast<Logger::SeverityLevel>(console_level));
     SetLogFileLevel(static_cast<Logger::SeverityLevel>(file_level));
 
-    // Start monitoring thread
-    std::thread([this]() { LoggerConfigChecker(); }).detach();
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    config_thread_ = std::thread([this]() { LoggerConfigChecker(); });
     return true;
 }
 
@@ -113,12 +125,33 @@ bool Logger::LoggerImpl::Init(const std::string &file_name, Logger::LoggerType t
                               Logger::SeverityLevel level, uint32_t max_file_size,
                               uint32_t max_backup_index, bool is_async)
 {
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        Stop();
+    }
+    if (config_thread_.joinable()) {
+        config_thread_.join();
+    }
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    is_running_ = true;
+
     if (spdlog::get("Logger")) {
         spdlog::warn("Logger already initialized, skipping re-initialization");
         return false;
     }
 
-    std::size_t max_file_size_bytes = 1024 * 1024 * max_file_size;
+    if (max_file_size == 0) {
+        std::cerr << "Warning: MaxFileSize must be greater than zero" << std::endl;
+        return false;
+    }
+
+    if (max_backup_index == 0) {
+        std::cerr << "Warning: MaxBackupIndex must be greater than zero" << std::endl;
+        return false;
+    }
+
+    std::size_t max_file_size_bytes = static_cast<std::size_t>(1024) * 1024
+                                      * static_cast<std::size_t>(max_file_size);
     std::vector<spdlog::sink_ptr> sinks;
 
     spdlog::level::level_enum console_level =
@@ -126,7 +159,8 @@ bool Logger::LoggerImpl::Init(const std::string &file_name, Logger::LoggerType t
     spdlog::level::level_enum file_level =
         GetLogLevelFromEnv("LOG_FILE_LEVEL", static_cast<spdlog::level::level_enum>(level));
 
-    switch (type) {
+    try {
+        switch (type) {
         case Logger::both: {
             console_sink_ = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
             file_sink_ = std::make_shared<spdlog::sinks::custom_rotating_file_sink_mt>(
@@ -155,6 +189,17 @@ bool Logger::LoggerImpl::Init(const std::string &file_name, Logger::LoggerType t
             console_sink_->set_level(console_level);
             sinks.push_back(console_sink_);
             break;
+        }
+    } catch (const spdlog::spdlog_ex &e) {
+        std::cerr << "Warning: Failed to create logger sinks: " << e.what() << std::endl;
+        console_sink_.reset();
+        file_sink_.reset();
+        return false;
+    } catch (const std::exception &e) {
+        std::cerr << "Warning: Failed to create logger sinks: " << e.what() << std::endl;
+        console_sink_.reset();
+        file_sink_.reset();
+        return false;
     }
 
     if (sinks.empty()) {
@@ -164,7 +209,9 @@ bool Logger::LoggerImpl::Init(const std::string &file_name, Logger::LoggerType t
 
     if (is_async) {
         log_buffer_size_ = std::max(log_buffer_size_, static_cast<size_t>(64 * 1024)); //64k
-        size_t thread_count = std::max(1u, std::thread::hardware_concurrency() / 4);   // 线程池
+        // A single sink serializes writes under its own mutex, so extra worker threads
+        // only add scheduling overhead for this logger.
+        const size_t thread_count = 1;
         
         // 尝试初始化或获取已存在的线程池
         bool thread_pool_available = false;
@@ -205,7 +252,14 @@ bool Logger::LoggerImpl::Init(const std::string &file_name, Logger::LoggerType t
 
 void Logger::LoggerImpl::Uninit()
 {
-    Stop();
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        Stop();
+    }
+    if (config_thread_.joinable()) {
+        config_thread_.join();
+    }
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (logger_) {
         logger_->flush();
         spdlog::drop("Logger");
@@ -220,6 +274,7 @@ void Logger::LoggerImpl::Uninit()
 void Logger::LoggerImpl::Log(Logger::SeverityLevel level, std::string &&msg, const char *file,
                              uint32_t line, const char *func)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (logger_) {
         logger_->log(spdlog::source_loc{file, static_cast<int>(line), func},
                      static_cast<spdlog::level::level_enum>(level), std::move(msg));
@@ -228,6 +283,7 @@ void Logger::LoggerImpl::Log(Logger::SeverityLevel level, std::string &&msg, con
 
 bool Logger::LoggerImpl::ShouldLog(Logger::SeverityLevel level) const
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     return logger_ && logger_->should_log(static_cast<spdlog::level::level_enum>(level));
 }
 
@@ -245,6 +301,7 @@ Logger::LoggerImpl::GetLogLevelFromEnv(const std::string &env_var,
 
 void Logger::LoggerImpl::SetFlushEvery(uint32_t flush_every)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (logger_) {
         spdlog::flush_every(std::chrono::seconds(flush_every));
     }
@@ -252,6 +309,7 @@ void Logger::LoggerImpl::SetFlushEvery(uint32_t flush_every)
 
 void Logger::LoggerImpl::SetFlushOnLevel(Logger::SeverityLevel flush_on_level)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (logger_) {
         logger_->flush_on(static_cast<spdlog::level::level_enum>(flush_on_level));
     }
@@ -259,6 +317,7 @@ void Logger::LoggerImpl::SetFlushOnLevel(Logger::SeverityLevel flush_on_level)
 
 void Logger::LoggerImpl::SetLogLevel(Logger::SeverityLevel level)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (logger_) {
         logger_->set_level(static_cast<spdlog::level::level_enum>(level));
     }
@@ -266,6 +325,7 @@ void Logger::LoggerImpl::SetLogLevel(Logger::SeverityLevel level)
 
 void Logger::LoggerImpl::SetLogPattern(const std::string &pattern)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (logger_) {
         logger_->set_pattern(pattern);
     }
@@ -273,6 +333,7 @@ void Logger::LoggerImpl::SetLogPattern(const std::string &pattern)
 
 void Logger::LoggerImpl::SetLogConsoleLevel(Logger::SeverityLevel level)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (console_sink_) {
         console_sink_->set_level(static_cast<spdlog::level::level_enum>(level));
     }
@@ -280,6 +341,7 @@ void Logger::LoggerImpl::SetLogConsoleLevel(Logger::SeverityLevel level)
 
 void Logger::LoggerImpl::SetLogFileLevel(Logger::SeverityLevel level)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (file_sink_) {
         file_sink_->set_level(static_cast<spdlog::level::level_enum>(level));
     }
@@ -287,5 +349,11 @@ void Logger::LoggerImpl::SetLogFileLevel(Logger::SeverityLevel level)
 
 void Logger::LoggerImpl::SetLogBufferSize(size_t size)
 {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (logger_) {
+        std::cerr << "Warning: Log buffer size must be set before async initialization"
+                  << std::endl;
+        return;
+    }
     log_buffer_size_ = size;
 }

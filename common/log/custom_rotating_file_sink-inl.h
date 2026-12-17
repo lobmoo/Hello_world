@@ -164,6 +164,26 @@ namespace sinks
                     .native();
         }
 
+        if (std::filesystem::exists(new_filename)) {
+            std::size_t collision_index = 1;
+            filename_t collision_name;
+            do {
+                if (dir.empty()) {
+                    collision_name = fmt_lib::format(
+                        SPDLOG_FILENAME_T("{}_{}_{}.log"), user_prefix_t, timestamp_t,
+                        collision_index);
+                } else {
+                    collision_name =
+                        (std::filesystem::path(dir)
+                         / fmt_lib::format(SPDLOG_FILENAME_T("{}_{}_{}.log"), user_prefix_t,
+                                           timestamp_t, collision_index))
+                            .native();
+                }
+                ++collision_index;
+            } while (std::filesystem::exists(collision_name));
+            new_filename = collision_name;
+        }
+
         // Rename current file to new filename
         if (!rename_file_(base_filename_, new_filename)) {
             file_helper_.reopen(true);
@@ -171,6 +191,10 @@ namespace sinks
             throw_spdlog_ex("Failed to rotate file: " + filename_to_str(base_filename_) + " to "
                             + filename_to_str(new_filename));
         }
+
+        // Reopen promptly: cleanup failures must not leave the sink closed.
+        file_helper_.open(base_filename_);
+        current_size_ = 0;
 
         // Collect and delete old files
         std::vector<std::filesystem::path> files;
@@ -200,13 +224,9 @@ namespace sinks
                 files.erase(files.begin());
             }
 
-        } catch (const std::exception &ex) {
-            SPDLOG_THROW(spdlog_ex("Error during file rotation: " + std::string(ex.what())));
+        } catch (const std::exception &) {
+            // The active log file is already reopened. Cleanup is best-effort.
         }
-
-        // Reopen main log file
-        file_helper_.open(base_filename_);
-        current_size_ = 0;
     }
 
     template <typename Mutex>

@@ -29,6 +29,8 @@
 #include <fstream>
 #include <atomic>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include "custom_rotating_file_sink.h"
 #include "logger.h"
 
@@ -40,7 +42,7 @@ private:
     struct LoggerConfig {
         explicit LoggerConfig(const std::string &json_path)
             : file_name("./"), type("console"), level("trace"), max_file_size(60),
-              max_backup_index(5), is_async(false), flush_on_level("error"),
+              max_backup_index(5), buffer_size(8192), is_async(false), flush_on_level("error"),
               log_console_level("info"), log_file_level("info"),
               log_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%t] [%s:%# %!] %v"), is_valid(true)
         {
@@ -183,6 +185,8 @@ private:
     size_t log_buffer_size_;
     std::atomic<bool> is_running_;
     std::string log_config_file_path_;
+    std::thread config_thread_;
+    mutable std::mutex lifecycle_mutex_;
 
     spdlog::level::level_enum GetLogLevelFromEnv(const std::string &env_var,
                                                  spdlog::level::level_enum default_level);

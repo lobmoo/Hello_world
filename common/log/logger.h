@@ -22,6 +22,8 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <functional>
+#include <chrono>
 
 /******************************************************** 
  * 日志系统配置文件示例
@@ -185,6 +187,39 @@ public:
         }
         return false;
     }
+
+    static bool shouldLog(const char *file, uint32_t line, uint32_t interval_ms)
+    {
+        struct Key {
+            const char *file;
+            uint32_t line;
+            bool operator==(const Key &other) const
+            {
+                return file == other.file && line == other.line;
+            }
+        };
+        struct KeyHash {
+            size_t operator()(const Key &key) const
+            {
+                size_t h1 = std::hash<const void *>{}(static_cast<const void *>(key.file));
+                size_t h2 = std::hash<uint32_t>{}(key.line);
+                return h1 ^ (h2 + 0x9e3779b9u + (h1 << 6) + (h1 >> 2));
+            }
+        };
+
+        using namespace std::chrono;
+        thread_local static std::unordered_map<Key, steady_clock::time_point, KeyHash>
+            last_log_times;
+        auto now = steady_clock::now();
+        Key key{file, line};
+        auto it = last_log_times.find(key);
+        if (it == last_log_times.end()
+            || duration_cast<milliseconds>(now - it->second).count() >= interval_ms) {
+            last_log_times[key] = now;
+            return true;
+        }
+        return false;
+    }
 };
 
 
@@ -194,8 +229,7 @@ public:
     Logger::GetInstance()->GetLogStream(Logger::level, __FILE__, __LINE__, __FUNCTION__).stream()
 
 #define LOG_TIME(level, interval_ms)                                                               \
-    if (LogRateLimiter::shouldLog(std::string(__FILE__) + ":" + std::to_string(__LINE__),          \
-                                  interval_ms))                                                    \
+    if (LogRateLimiter::shouldLog(__FILE__, __LINE__, interval_ms))                                \
     LOG(level)
 
 
