@@ -36,10 +36,6 @@ Logger::LoggerImpl::LoggerImpl()
 Logger::LoggerImpl::~LoggerImpl()
 {
     Uninit();
-    try {
-        spdlog::shutdown();
-    } catch (...) {
-    }
 }
 
 void Logger::LoggerImpl::LoggerConfigChecker()
@@ -242,7 +238,7 @@ bool Logger::LoggerImpl::Init(const std::string &file_name, Logger::LoggerType t
         logger_ = std::make_shared<spdlog::logger>("Logger", sinks.begin(), sinks.end());
     }
 
-    logger_->set_level(spdlog::level::trace);
+    logger_->set_level(static_cast<spdlog::level::level_enum>(level));
     logger_->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%t] [%s:%# %!] %v");
 
     spdlog::register_logger(logger_);
@@ -264,10 +260,6 @@ void Logger::LoggerImpl::Uninit()
         logger_->flush();
         spdlog::drop("Logger");
         logger_.reset();
-    }
-    try {
-        spdlog::shutdown();
-    } catch (...) {
     }
 }
 

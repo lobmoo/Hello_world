@@ -286,6 +286,9 @@ TEST_F(LoggerTest, LogLevelFilterTest)
 {
     ASSERT_TRUE(Logger::GetInstance()->Init(test_log_file_, Logger::file, Logger::warning, 1, 3));
 
+    EXPECT_FALSE(Logger::GetInstance()->ShouldLog(Logger::info));
+    EXPECT_TRUE(Logger::GetInstance()->ShouldLog(Logger::warning));
+
     LOG(trace) << "Trace message - should not appear";
     LOG(debug) << "Debug message - should not appear";
     LOG(info) << "Info message - should not appear";
@@ -303,6 +306,25 @@ TEST_F(LoggerTest, LogLevelFilterTest)
     EXPECT_TRUE(content.find("Warning message") != std::string::npos);
     EXPECT_TRUE(content.find("Error message") != std::string::npos);
     EXPECT_TRUE(content.find("Critical message") != std::string::npos);
+}
+
+TEST_F(LoggerTest, LogMacrosDoNotCaptureElse)
+{
+    ASSERT_TRUE(Logger::GetInstance()->Init("", Logger::console, Logger::critical, 1, 1));
+
+    bool else_ran = false;
+    if (true)
+        LOG(info) << "This message is filtered";
+    else
+        else_ran = true;
+    EXPECT_FALSE(else_ran);
+
+    else_ran = false;
+    if (true)
+        LOG_TIME(info, 0) << "This message is filtered";
+    else
+        else_ran = true;
+    EXPECT_FALSE(else_ran);
 }
 
 /**
@@ -1845,16 +1867,14 @@ TEST_F(LoggerTest, InvalidRotationArgumentsTest)
 /**
  * @test 50. ShouldLogDirectTest - ShouldLog 直接调用验证
  * @brief 验证 ShouldLog 方法正确反映 logger-level 的过滤状态
- * @note ShouldLog 检查的是 spdlog logger-level（由 SetLogLevel 设置），
+ * @note ShouldLog 检查的是 spdlog logger-level（由 Init() 和 SetLogLevel 设置），
  *       而非 sink-level（由 SetLogFileLevel/SetLogConsoleLevel 设置）。
- *       注意：Init() 内部会硬编码 logger_->set_level(trace)，因此需要通过
- *       SetLogLevel() 动态设置 logger-level 才能改变 ShouldLog 的返回值。
  */
 TEST_F(LoggerTest, ShouldLogDirectTest)
 {
     ASSERT_TRUE(Logger::GetInstance()->Init(test_log_file_, Logger::file, Logger::trace, 10, 3));
 
-    // Init 后 logger-level 默认为 trace，所有级别都应返回 true
+    // Init 使用 trace 级别，因此所有日志级别都应通过 logger-level 检查
     EXPECT_TRUE(Logger::GetInstance()->ShouldLog(Logger::trace));
     EXPECT_TRUE(Logger::GetInstance()->ShouldLog(Logger::debug));
     EXPECT_TRUE(Logger::GetInstance()->ShouldLog(Logger::info));

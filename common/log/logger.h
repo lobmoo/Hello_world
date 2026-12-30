@@ -39,7 +39,7 @@
     "IsAsync": false,
     "BufferSize": 8192,
     "FlushOnLevel": "error",
-    "ConsoleLogLevel": "tarce",
+    "ConsoleLogLevel": "trace",
     "FileLogLevel": "error",
     "LogPattern": "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%t] [%s:%# %!] %v"
   }
@@ -225,11 +225,13 @@ public:
 
 /*该宏定义为流，性能较原生稍有下降*/
 #define LOG(level)                                                                                 \
-    if (Logger::GetInstance()->ShouldLog(Logger::level))                                           \
+    for (bool log_enabled_once = Logger::GetInstance()->ShouldLog(Logger::level);                  \
+         log_enabled_once; log_enabled_once = false)                                               \
     Logger::GetInstance()->GetLogStream(Logger::level, __FILE__, __LINE__, __FUNCTION__).stream()
 
 #define LOG_TIME(level, interval_ms)                                                               \
-    if (LogRateLimiter::shouldLog(__FILE__, __LINE__, interval_ms))                                \
+    for (bool log_time_enabled_once = LogRateLimiter::shouldLog(__FILE__, __LINE__, interval_ms);  \
+         log_time_enabled_once; log_time_enabled_once = false)                                     \
     LOG(level)
 
 
